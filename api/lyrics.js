@@ -1,15 +1,8 @@
 import { rateLimit } from "../lib/ratelimit.js";
-// api/lyrics.js
-//   GET /api/lyrics?title=&artist=&duration=<detik>[&q=<pencarian manual>]
-//
-// Sumber: LRCLIB (gratis, tanpa API key, ada lirik tersinkron per baris),
-// cadangan: lyrics.ovh (teks biasa). Judul SoundCloud biasanya berantakan
-// ("Artis - Judul (Official Video) ft. X"), jadi dibersihkan dan dicoba
-// dengan beberapa kombinasi artis/judul sebelum menyerah.
+import { applySecurityHeaders, applyCors, checkOriginAndBrowser, requireJwt } from "../lib/security.js";
 
 const UA = "SoundXs/2.0 (https://soundxs.web.id)";
 const TIMEOUT = 6000;
-
 const NOISE = /\b(official|video|audio|lyrics?|lirik|mv|m\/v|hd|hq|4k|visuali[sz]er|remaster(ed)?|clip|music video|full version|explicit|prod\.?|karaoke|cover|sub(title)?s?|terjemahan|subtitle indonesia|with lyrics)\b/i;
 
 const first = (v) => (Array.isArray(v) ? v[0] : v);
@@ -23,10 +16,9 @@ function decodeText(value) {
 
 export function cleanTitle(raw) {
   let s = String(raw || "");
-  // buang isi kurung yang berisi kata "sampah"
   s = s.replace(/[\(\[\{][^\)\]\}]*[\)\]\}]/g, (m) => (NOISE.test(m) || /\b(feat|ft)\b/i.test(m) ? " " : m));
-  s = s.split(/\s[|｜•]\s/)[0];                     // "Judul | Channel"
-  s = s.replace(/\s+(feat\.?|ft\.?|featuring)\s+.*$/i, ""); // "Judul ft. X"
+  s = s.split(/\s[|｜•]\s/)[0];
+  s = s.replace(/\s+(feat\.?|ft\.?|featuring)\s+.*$/i, "");
   s = s.replace(NOISE, " ");
   s = s.replace(/["“”]/g, "").replace(/\s{2,}/g, " ").trim();
   s = s.replace(/[\s\-–—_:]+$/g, "").replace(/^[\s\-–—_:]+/g, "");
@@ -42,7 +34,6 @@ export function cleanArtist(raw) {
     .trim();
 }
 
-// Kumpulkan kandidat {artist, title} dari judul + nama uploader
 export function buildCandidates(title, uploader) {
   const out = [];
   const seen = new Set();
@@ -64,7 +55,7 @@ export function buildCandidates(title, uploader) {
     const a = parts[0].trim();
     const t = parts.slice(1).join(" - ").trim();
     add(a, cleanTitle(t));
-    add(cleanTitle(t), a);          // kadang formatnya terbalik: "Judul - Artis"
+    add(cleanTitle(t), a);
     add("", cleanTitle(t));
   }
   add(up, cleaned);
@@ -130,8 +121,6 @@ export function parseLrc(lrc) {
   }
   entries.sort((x, y) => x.t - y.t);
 
-  // Baris LRC tanpa teks = penanda penyanyi berhenti (awal jeda/instrumental).
-  // Disimpan sebagai `end` pada baris sebelumnya supaya jeda bisa dideteksi akurat.
   const lines = [];
   for (const e of entries) {
     if (e.text) lines.push({ t: e.t, text: e.text });
@@ -158,7 +147,6 @@ function toResult(item, source) {
 }
 
 async function viaLrclib(cands, duration) {
-  // 1) cocokkan persis (paling akurat) untuk tiap kandidat berartis
   for (const c of cands) {
     if (!c.artist) continue;
     const qs = new URLSearchParams({ artist_name: c.artist, track_name: c.title });
@@ -170,7 +158,6 @@ async function viaLrclib(cands, duration) {
     }
   }
 
-  // 2) pencarian: kumpulkan hasil dari semua kandidat, ambil skor terbaik
   let best = null, bestScore = -1;
   for (const c of cands) {
     const qs = new URLSearchParams({ track_name: c.title });
@@ -181,14 +168,13 @@ async function viaLrclib(cands, duration) {
       const sc = score(it, c, duration, false);
       if (sc > bestScore) { best = it; bestScore = sc; }
     }
-    if (bestScore >= 7) break; // sudah sangat cocok, tak perlu cari lagi
+    if (bestScore >= 7) break;
   }
   if (best) {
     const r = toResult(best, "lrclib");
     if (r) return r;
   }
 
-  // 3) pencarian bebas "artis judul" (menangani judul yang tidak bisa dipisah)
   const free = [cands[0] && `${cands[0].artist} ${cands[0].title}`.trim(), cands[cands.length - 1]?.title]
     .filter(Boolean);
   for (const q of free) {
@@ -219,7 +205,6 @@ async function viaOvh(cands) {
   return null;
 }
 
-// Pencarian manual dari pengguna: "artis judul" bebas
 async function viaManual(q, duration) {
   const list = await getJson(`${LRCLIB}/search?q=${encodeURIComponent(q)}`);
   if (!Array.isArray(list)) return null;
@@ -232,17 +217,20 @@ async function viaManual(q, duration) {
 }
 
 export default async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "https://soundxs.web.id");
-  res.setHeader("Vary", "Origin");
-  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-  if (req.method === "OPTIONS") return res.status(200).end();
+  applySecurityHeaders(res, { cacheControl: "private, no-store, max-age=0" });
+  applyCors(req, res, "GET, OPTIONS");
+
+  if (req.method === "OPTIONS") return res.status(204).end();
+  if (!checkOriginAndBrowser(req, res, { strictOrigin: true })) return;
+  if (!requireJwt(req, res)) return;
   if (await rateLimit(req, res, { name: "lyrics", max: 90 })) return;
   if (req.method !== "GET") return res.status(405).json({ success: false, error: "Method not allowed" });
 
   const title = String(first(req.query.title) || "").slice(0, 200);
   const artist = String(first(req.query.artist) || "").slice(0, 100);
   const manual = String(first(req.query.q) || "").slice(0, 150).trim();
-  const duration = Math.round(Number(first(req.query.duration)) || 0);
+  const rawDur = Number(first(req.query.duration));
+  const duration = Number.isFinite(rawDur) && rawDur > 0 && rawDur <= 7200 ? Math.round(rawDur) : 0;
 
   if (!title && !manual) return res.status(400).json({ success: false, error: "title wajib diisi" });
 
@@ -256,13 +244,11 @@ export default async function handler(req, res) {
     }
 
     if (!result) {
-      res.setHeader("Cache-Control", "public, s-maxage=300");
       return res.status(200).json({ success: false, error: "Lirik tidak ditemukan" });
     }
-    res.setHeader("Cache-Control", manual ? "no-store" : "public, s-maxage=86400, stale-while-revalidate=604800");
     return res.status(200).json(result);
   } catch (err) {
-    console.error("[lyrics]", err);
+    console.error("[lyrics]", err.message);
     return res.status(500).json({ success: false, error: "Terjadi kesalahan di server" });
   }
 }

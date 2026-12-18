@@ -1,4 +1,11 @@
 import { rateLimit } from "../lib/ratelimit.js";
+import {
+  applySecurityHeaders,
+  applyCors,
+  checkOriginAndBrowser,
+  requireJwt,
+  parseAllowedHttpsUrl,
+} from "../lib/security.js";
 
 const TIMEOUT_MS = 12000;
 const MAX_TRACKS = 100;
@@ -6,16 +13,17 @@ const MAX_BODY = 4 * 1024 * 1024;
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 const json = (res, status, body) => res.status(status).json(body);
 
+const ALLOWED_PROVIDER_HOSTS = /(^|\.)(spotify\.com|deezer\.com|youtube\.com|apple\.com)$/i;
+
 class ImportError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
-/* Link -> { provider, id }. Client tidak pernah mengirim provider atau URL upstream.
-   Server hanya fetch host yang ada di sini, id divalidasi regex, jadi tidak bisa diarahkan ke URL sembarang. */
 export function parsePlaylistUrl(raw) {
   let u;
   try { u = new URL(String(raw || "").trim()); } catch { return null; }
-  if (u.protocol !== "https:") return null;
+  if (u.protocol !== "https:" || u.username || u.password) return null;
+  if (u.port && u.port !== "443") return null;
   const host = u.hostname.toLowerCase();
   const path = u.pathname;
 
@@ -41,14 +49,21 @@ export function parsePlaylistUrl(raw) {
 }
 
 const trustedNext = (next, host) => {
-  try { const u = new URL(next); return u.protocol === "https:" && u.hostname === host ? u.href : null; } catch { return null; }
+  try {
+    const u = new URL(next);
+    return u.protocol === "https:" && !u.username && !u.password && u.hostname === host ? u.href : null;
+  } catch { return null; }
 };
 
 async function fetchText(url, signal, headers = {}) {
   const r = await fetch(url, {
     signal,
+    redirect: "follow",
     headers: { "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9", ...headers },
   });
+  if (r.url && !parseAllowedHttpsUrl(r.url, ALLOWED_PROVIDER_HOSTS)) {
+    throw new ImportError(502, "Redirect sumber playlist tidak diizinkan");
+  }
   if (!r.ok) throw new ImportError(r.status === 404 ? 404 : 502, "Sumber playlist mengembalikan status " + r.status);
   const text = await r.text();
   if (text.length > MAX_BODY) throw new ImportError(502, "Respons sumber terlalu besar");
@@ -58,7 +73,6 @@ async function fetchText(url, signal, headers = {}) {
 const decodeEntities = s => String(s || "")
   .replace(/&quot;/g, '"').replace(/&#39;|&#x27;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 
-/* Spotify Web API (butuh client credentials). Kalau gagal, handler jatuh ke embed. */
 async function spotifyApi(id, signal) {
   const cid = process.env.SPOTIFY_CLIENT_ID, secret = process.env.SPOTIFY_CLIENT_SECRET;
   if (!cid || !secret) return null;
@@ -93,7 +107,6 @@ async function spotifyApi(id, signal) {
   return { name, tracks: tracks.slice(0, MAX_TRACKS) };
 }
 
-/* Fallback tanpa kredensial: halaman embed Spotify menyimpan daftar lagu di __NEXT_DATA__. */
 async function spotifyEmbed(id, signal) {
   const html = await fetchText(`https://open.spotify.com/embed/playlist/${id}`, signal);
   const m = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
@@ -130,7 +143,6 @@ function findVideoRenderers(node, out, depth = 0) {
 }
 const runsText = o => o?.simpleText || (o?.runs || []).map(r => r.text).join("") || "";
 
-/* YouTube / YouTube Music: halaman playlist publik menyimpan ytInitialData. Ambil halaman pertama. */
 async function youtube(id, signal) {
   const html = await fetchText(`https://www.youtube.com/playlist?list=${encodeURIComponent(id)}&hl=en`, signal);
   const m = html.match(/ytInitialData\s*=\s*(\{[\s\S]*?\});\s*<\/script>/);
@@ -145,7 +157,6 @@ async function youtube(id, signal) {
   return { name: String(name), tracks };
 }
 
-/* Apple Music: JSON-LD MusicPlaylist dulu, lalu serialized-server-data sebagai cadangan. */
 function collectSongs(node, out, seen, depth = 0) {
   if (!node || typeof node !== "object" || depth > 30 || out.length >= MAX_TRACKS) return;
   if (Array.isArray(node)) { for (const x of node) collectSongs(x, out, seen, depth + 1); return; }
@@ -155,6 +166,7 @@ function collectSongs(node, out, seen, depth = 0) {
   }
   for (const k of Object.keys(node)) collectSongs(node[k], out, seen, depth + 1);
 }
+
 async function apple(id, signal) {
   const html = await fetchText(`https://music.apple.com/us/playlist/_/${id}`, signal);
   const og = html.match(/<meta property="og:title" content="([^"]*)"/);
@@ -177,10 +189,12 @@ async function apple(id, signal) {
 }
 
 export default async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "https://soundxs.web.id");
-  res.setHeader("Vary", "Origin");
-  res.setHeader("Cache-Control", "no-store");
+  applySecurityHeaders(res, { cacheControl: "no-store, max-age=0" });
+  applyCors(req, res, "GET, OPTIONS");
+
   if (req.method === "OPTIONS") return res.status(204).end();
+  if (!checkOriginAndBrowser(req, res, { strictOrigin: true })) return;
+  if (!requireJwt(req, res)) return;
   if (req.method !== "GET") return json(res, 405, { success: false, error: "Method not allowed" });
   if (await rateLimit(req, res, { name: "playlist-import", max: 20 })) return;
 

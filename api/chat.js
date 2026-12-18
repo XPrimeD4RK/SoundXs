@@ -1,39 +1,43 @@
 // api/chat.js
 // Chat global. Identitas pengirim = akun Google (cookie sesi dari /api/auth).
-//   GET    -> daftar pesan (publik, bisa dibaca tanpa login)
-//   POST   -> kirim pesan   (wajib login)
+//   GET    -> daftar pesan (publik untuk browser origin SoundXs)
+//   POST   -> kirim pesan   (wajib login + Origin valid + rate limit)
 //   PUT    -> edit pesan sendiri
 //   DELETE -> hapus pesan sendiri
 
 import { parseCookies } from "../lib/cookies.js";
 import { SESSION_COOKIE, readSession } from "../lib/session.js";
+import { rateLimit } from "../lib/ratelimit.js";
+import { applySecurityHeaders, applyCors, checkOriginAndBrowser, parseJsonBody } from "../lib/security.js";
 
-// ============================================================
-// KV Backend: Upstash REST API (langsung via fetch, tanpa package)
-// Env: KV_REST_API_URL + KV_REST_API_TOKEN
-// ============================================================
 const KV_URL = process.env.KV_REST_API_URL;
 const KV_TOKEN = process.env.KV_REST_API_TOKEN;
 const useKV = !!(KV_URL && KV_TOKEN);
 
 async function kvCmd(...args) {
-  const r = await fetch(KV_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${KV_TOKEN}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(args),
-  });
-  const text = await r.text();
-  let data;
-  try { data = JSON.parse(text); }
-  catch { throw new Error("KV invalid response: " + text.slice(0, 200)); }
-  if (!r.ok || data.error) throw new Error("KV: " + (data.error || r.status));
-  return data.result;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 5000);
+  try {
+    const r = await fetch(KV_URL, {
+      method: "POST",
+      signal: ctl.signal,
+      headers: {
+        Authorization: `Bearer ${KV_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(args),
+    });
+    const text = await r.text();
+    let data;
+    try { data = JSON.parse(text); }
+    catch { throw new Error("KV invalid response"); }
+    if (!r.ok || data.error) throw new Error("KV: " + (data.error || r.status));
+    return data.result;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-// Wrapper supaya API-nya sama kayak @vercel/kv (lrange, lpush, lindex, lset, ltrim)
 const kv = useKV ? {
   lrange: (key, start, stop) => kvCmd("LRANGE", key, start, stop),
   lpush: (key, value) => kvCmd("LPUSH", key, value),
@@ -47,20 +51,10 @@ const kv = useKV ? {
 const memStore = { messages: [] };
 const KEY = "soundpulse:chat:messages";
 
-// ============================================================
-// Auto-hapus riwayat chat: pesan hanya hidup 24 jam sejak dikirim
-// supaya database tidak penuh.
-//  1) GET selalu menyaring pesan > 24 jam (tidak pernah tampil).
-//  2) purgeExpired() membuang pesan kadaluarsa dari ekor list di KV
-//     (list = terbaru di depan, terlama di belakang).
-//  3) Setiap POST memasang EXPIRE 24 jam pada seluruh key sebagai
-//     jaring pengaman: kalau tidak ada pesan baru, semua data hilang
-//     sendiri tepat saat pesan terakhir berumur 24 jam.
-// ============================================================
 const CHAT_TTL_MS = 24 * 60 * 60 * 1000;
 const CHAT_TTL_SEC = 24 * 60 * 60;
-const PURGE_INTERVAL_MS = 60_000;     // hemat command Upstash
-const PURGE_MAX_PER_RUN = 100;        // batas hapus per eksekusi
+const PURGE_INTERVAL_MS = 60_000;
+const PURGE_MAX_PER_RUN = 100;
 let lastPurge = 0;
 
 const isExpired = (m, now = Date.now()) =>
@@ -77,46 +71,31 @@ async function purgeExpired(force = false) {
   }
   try {
     for (let i = 0; i < PURGE_MAX_PER_RUN; i++) {
-      const raw = await kv.lindex(KEY, -1);          // pesan paling lama
-      if (raw === null || raw === undefined) break;  // list kosong
+      const raw = await kv.lindex(KEY, -1);
+      if (raw === null || raw === undefined) break;
       const m = parseMsg(raw);
-      if (!isExpired(m, now)) break;                 // sisanya masih baru
-      // LREM (bukan RPOP): hanya menghapus entri persis ini, jadi aman
-      // walau ada pesan lain yang masuk/ter-trim bersamaan.
+      if (!isExpired(m, now)) break;
       await kv.lrem(KEY, -1, typeof raw === "string" ? raw : JSON.stringify(raw));
     }
   } catch (e) {
-    console.error("[chat] purge gagal:", e);        // best-effort, jangan ganggu request
+    console.error("[chat] purge gagal:", e.message);
   }
 }
 
+// Blokir keras SVG/HTML/JS untuk mencegah Stored XSS melalui lampiran
 const IMAGE_DATA_URI = /^data:image\/(png|jpe?g|gif|webp|bmp);base64,[A-Za-z0-9+/]+=*$/;
-const FILE_DATA_URI = /^data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+=*$/i;
+const ALLOWED_FILE_MIME_RE = /^data:(application\/(pdf|zip|x-zip-compressed|json|octet-stream)|text\/plain|audio\/(mpeg|mp4|wav|ogg|aac|flac)|image\/(png|jpe?g|gif|webp|bmp));base64,[A-Za-z0-9+/]+=*$/i;
+const ID_RE = /^[a-zA-Z0-9_-]{4,40}$/;
 
 function isValidDataUri(value, re, maxLen = 700000) {
   return typeof value === "string" && value.length > 0 && value.length < maxLen && re.test(value);
-}
-
-const RATE_LIMIT_WINDOW_MS = 10_000;
-const RATE_LIMIT_MAX = 8;
-const rateMap = new Map();
-
-function isRateLimited(key) {
-  const now = Date.now();
-  const entry = rateMap.get(key);
-  if (!entry || now - entry.windowStart > RATE_LIMIT_WINDOW_MS) {
-    rateMap.set(key, { windowStart: now, count: 1 });
-    return false;
-  }
-  entry.count += 1;
-  return entry.count > RATE_LIMIT_MAX;
 }
 
 const parseMsg = (m) => {
   try { return typeof m === "string" ? JSON.parse(m) : m; } catch { return null; }
 };
 
-async function findMessageIndex(id, useKV) {
+async function findMessageIndex(id) {
   if (useKV) {
     const raw = await kv.lrange(KEY, 0, 199);
     for (let i = 0; i < raw.length; i++) {
@@ -128,12 +107,12 @@ async function findMessageIndex(id, useKV) {
   return memStore.messages.findIndex(m => m.id === id);
 }
 
-async function loadMessageAt(idx, useKV) {
+async function loadMessageAt(idx) {
   if (useKV) return parseMsg(await kv.lindex(KEY, idx));
   return memStore.messages[idx];
 }
 
-async function saveMessageAt(idx, msg, useKV) {
+async function saveMessageAt(idx, msg) {
   if (useKV) await kv.lset(KEY, idx, JSON.stringify(msg));
   else memStore.messages[idx] = msg;
 }
@@ -141,20 +120,17 @@ async function saveMessageAt(idx, msg, useKV) {
 const safeAvatar = (a) => (typeof a === "string" && /^https:\/\//.test(a) ? a : null);
 
 export default async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "https://soundxs.web.id");
-  res.setHeader("Vary", "Origin");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  res.setHeader("Cache-Control", "no-store");
+  applySecurityHeaders(res, { cacheControl: "no-store, max-age=0" });
+  applyCors(req, res, "GET, POST, PUT, DELETE, OPTIONS");
 
-  if (req.method === "OPTIONS") return res.status(200).end();
+  if (req.method === "OPTIONS") return res.status(204).end();
+  if (!checkOriginAndBrowser(req, res, { strictOrigin: req.method !== "GET" })) return;
 
-  // useKV udah dihitung di atas, tinggal pakai
   const session = readSession(parseCookies(req)[SESSION_COOKIE]);
 
   try {
-    // ============ GET ============
     if (req.method === "GET") {
+      if (await rateLimit(req, res, { name: "chat-read", max: 120, windowSec: 60 })) return;
       await purgeExpired();
       const now = Date.now();
       let messages;
@@ -174,8 +150,8 @@ export default async function handler(req, res) {
           avatar: safeAvatar(m.avatar),
           admin: !!m.admin,
           text: m.text || "",
-          image: m.image || null,
-          file: m.file || null,
+          image: m.image && isValidDataUri(m.image, IMAGE_DATA_URI) ? m.image : null,
+          file: m.file && isValidDataUri(m.file.data, ALLOWED_FILE_MIME_RE) ? m.file : null,
           replyTo: m.replyTo || null,
           ts: m.ts,
           editedAt: m.editedAt || null,
@@ -184,33 +160,35 @@ export default async function handler(req, res) {
       return res.status(200).json({ success: true, messages: out, storage: useKV ? "kv" : "memory" });
     }
 
-    // Semua operasi tulis wajib login Google
     if (!session) {
       return res.status(401).json({ success: false, code: "AUTH", error: "Login dengan Google dulu untuk ikut chat" });
     }
-    if (isRateLimited(session.uid)) {
-      return res.status(429).json({ success: false, error: "Terlalu banyak request, coba lagi sebentar" });
-    }
+    if (await rateLimit(req, res, { name: "chat-write", max: 8, windowSec: 10, keySuffix: session.uid })) return;
 
-    const body = typeof req.body === "string" ? JSON.parse(req.body) : (req.body || {});
+    const parsed = parseJsonBody(req);
+    if (!parsed.ok) return res.status(400).json({ success: false, error: parsed.error });
+    const body = parsed.data;
 
-    // ============ POST ============
     if (req.method === "POST") {
       const { text, image, file, replyTo, clientId } = body;
       const safeId = typeof clientId === "string" && /^[a-z0-9]{6,30}$/i.test(clientId) ? clientId : null;
 
       const cleanText = text ? String(text).slice(0, 500).trim() : "";
       const cleanImage = isValidDataUri(image, IMAGE_DATA_URI) ? image : null;
-      const cleanFile = file && typeof file === "object" && isValidDataUri(file.data, FILE_DATA_URI)
+      const cleanFile = file && typeof file === "object" && isValidDataUri(file.data, ALLOWED_FILE_MIME_RE)
         ? {
-            name: String(file.name || "file").slice(0, 100).replace(/[<>"'&]/g, ""),
-            type: String(file.type || "").slice(0, 60),
-            size: Number(file.size) || 0,
+            name: String(file.name || "file").slice(0, 100).replace(/[<>"'&\\/]/g, ""),
+            type: String(file.type || "").slice(0, 60).replace(/[^a-z0-9./+-]/gi, ""),
+            size: Math.max(0, Math.min(Number(file.size) || 0, 700000)),
             data: file.data,
           }
         : null;
-      if ((image && !cleanImage) || (file && !cleanFile)) return res.status(400).json({ success: false, error: "Format lampiran tidak valid" });
-      if (!cleanText && !cleanImage && !cleanFile) return res.status(400).json({ success: false, error: "Pesan kosong" });
+      if ((image && !cleanImage) || (file && !cleanFile)) {
+        return res.status(400).json({ success: false, error: "Format lampiran tidak diizinkan" });
+      }
+      if (!cleanText && !cleanImage && !cleanFile) {
+        return res.status(400).json({ success: false, error: "Pesan kosong" });
+      }
 
       const cleanReply = replyTo && typeof replyTo === "object"
         ? {
@@ -243,7 +221,7 @@ export default async function handler(req, res) {
       if (useKV) {
         await kv.lpush(KEY, JSON.stringify(msg));
         await kv.ltrim(KEY, 0, 199);
-        await kv.expire(KEY, CHAT_TTL_SEC);   // jaring pengaman 24 jam
+        await kv.expire(KEY, CHAT_TTL_SEC);
         await purgeExpired();
       } else {
         memStore.messages.push(msg);
@@ -253,48 +231,50 @@ export default async function handler(req, res) {
       return res.status(200).json({ success: true, message: msg });
     }
 
-    // ============ PUT (EDIT) ============
     if (req.method === "PUT") {
       const { id, text } = body;
-      if (!id || !text) return res.status(400).json({ success: false, error: "Data tidak lengkap" });
+      if (typeof id !== "string" || !ID_RE.test(id) || !text) {
+        return res.status(400).json({ success: false, error: "Data tidak lengkap atau ID tidak valid" });
+      }
 
       const cleanText = String(text).slice(0, 500).trim();
       if (!cleanText) return res.status(400).json({ success: false, error: "Pesan tidak boleh kosong" });
 
-      const idx = await findMessageIndex(id, useKV);
+      const idx = await findMessageIndex(id);
       if (idx === -1) return res.status(404).json({ success: false, error: "Pesan tidak ditemukan" });
 
-      const msg = await loadMessageAt(idx, useKV);
+      const msg = await loadMessageAt(idx);
       if (!msg || msg.deleted) return res.status(410).json({ success: false, error: "Pesan sudah dihapus" });
       if (msg.uid !== session.uid) return res.status(403).json({ success: false, error: "Kamu tidak bisa mengedit pesan ini" });
 
       msg.text = cleanText;
       msg.editedAt = Date.now();
-      await saveMessageAt(idx, msg, useKV);
+      await saveMessageAt(idx, msg);
       return res.status(200).json({ success: true, message: { id: msg.id, text: msg.text, editedAt: msg.editedAt } });
     }
 
-    // ============ DELETE ============
     if (req.method === "DELETE") {
       const { id } = body;
-      if (!id) return res.status(400).json({ success: false, error: "ID pesan tidak ada" });
+      if (typeof id !== "string" || !ID_RE.test(id)) {
+        return res.status(400).json({ success: false, error: "ID pesan tidak valid" });
+      }
 
-      const idx = await findMessageIndex(id, useKV);
+      const idx = await findMessageIndex(id);
       if (idx === -1) return res.status(404).json({ success: false, error: "Pesan tidak ditemukan" });
 
-      const msg = await loadMessageAt(idx, useKV);
+      const msg = await loadMessageAt(idx);
       if (!msg) return res.status(404).json({ success: false, error: "Pesan tidak ditemukan" });
       if (msg.deleted) return res.status(200).json({ success: true });
       if (msg.uid !== session.uid) return res.status(403).json({ success: false, error: "Kamu tidak bisa menghapus pesan ini" });
 
       const tombstone = { id: msg.id, uid: msg.uid, name: msg.name, avatar: msg.avatar, deleted: true, ts: msg.ts, deletedAt: Date.now() };
-      await saveMessageAt(idx, tombstone, useKV);
+      await saveMessageAt(idx, tombstone);
       return res.status(200).json({ success: true });
     }
 
     return res.status(405).json({ success: false, error: "Method not allowed" });
   } catch (err) {
-    console.error("[chat]", err);
+    console.error("[chat]", err.message);
     return res.status(500).json({ success: false, error: "Terjadi kesalahan di server" });
   }
 }

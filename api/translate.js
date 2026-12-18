@@ -1,10 +1,11 @@
 import { rateLimit } from "../lib/ratelimit.js";
-// api/translate.js
-//   POST /api/translate   body: { "lines": ["...", ...], "to": "id" }
-//   -> { success: true, lines: ["...", ...] }   (urutan & jumlah sama dengan input)
-//
-// Rantai sumber: Google gtx (batch) -> MyMemory (per baris, fallback).
-// Status upstream dicatat ke log supaya kelihatan kenapa gagal.
+import {
+  applySecurityHeaders,
+  applyCors,
+  checkOriginAndBrowser,
+  requireJwt,
+  parseJsonBody,
+} from "../lib/security.js";
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36";
 const LANGS = new Set(["id", "en", "ms", "ja", "ko", "zh-CN", "es", "ar"]);
@@ -31,18 +32,12 @@ async function gtx(text, to) {
     const r = await timedFetch(`https://translate.googleapis.com/translate_a/single?${qs}`, {
       headers: { "User-Agent": UA, Accept: "application/json" },
     });
-    if (!r.ok) {
-      console.error(`[translate] gtx status ${r.status}`);
-      return null;
-    }
+    if (!r.ok) return null;
     const data = await r.json();
-    if (!Array.isArray(data) || !Array.isArray(data[0])) {
-      console.error("[translate] gtx unexpected shape");
-      return null;
-    }
+    if (!Array.isArray(data) || !Array.isArray(data[0])) return null;
     return data[0].map(seg => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : "")).join("");
   } catch (err) {
-    console.error("[translate] gtx error", err.name, err.message);
+    console.error("[translate] gtx error", err.name);
     return null;
   }
 }
@@ -53,18 +48,12 @@ async function mymemory(text, to) {
     const r = await timedFetch(`https://api.mymemory.translated.net/get?${qs}`, {
       headers: { "User-Agent": UA, Accept: "application/json" },
     });
-    if (!r.ok) {
-      console.error(`[translate] mymemory status ${r.status}`);
-      return null;
-    }
+    if (!r.ok) return null;
     const d = await r.json();
-    if (d.responseStatus !== 200 || typeof d.responseData?.translatedText !== "string") {
-      console.error("[translate] mymemory", d.responseStatus, String(d.responseDetails || "").slice(0, 120));
-      return null;
-    }
+    if (d.responseStatus !== 200 || typeof d.responseData?.translatedText !== "string") return null;
     return d.responseData.translatedText.trim();
   } catch (err) {
-    console.error("[translate] mymemory error", err.name, err.message);
+    console.error("[translate] mymemory error", err.name);
     return null;
   }
 }
@@ -92,7 +81,6 @@ async function translateAll(items, to, out, deadline) {
         continue;
       }
     }
-    // gtx gagal atau baris tidak cocok: fallback per baris ke MyMemory, paralel terbatas
     for (let k = 0; k < chunk.length && Date.now() < deadline; k += MM_CONCURRENCY) {
       const slice = chunk.slice(k, k + MM_CONCURRENCY);
       const results = await Promise.all(slice.map(c => mymemory(c.text, to)));
@@ -102,19 +90,19 @@ async function translateAll(items, to, out, deadline) {
 }
 
 export default async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "https://soundxs.web.id");
-  res.setHeader("Vary", "Origin");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  res.setHeader("Cache-Control", "no-store");
+  applySecurityHeaders(res, { cacheControl: "no-store, max-age=0" });
+  applyCors(req, res, "POST, OPTIONS");
+
   if (req.method === "OPTIONS") return res.status(204).end();
+  if (!checkOriginAndBrowser(req, res, { strictOrigin: true })) return;
+  if (!requireJwt(req, res)) return;
   if (req.method !== "POST") return res.status(405).json({ success: false, error: "Method not allowed" });
   if (await rateLimit(req, res, { name: "translate", max: 30 })) return;
 
-  let body = req.body;
-  if (typeof body === "string") {
-    try { body = JSON.parse(body); } catch { body = null; }
-  }
+  const parsed = parseJsonBody(req);
+  if (!parsed.ok) return res.status(400).json({ success: false, error: parsed.error });
+  const body = parsed.data;
+
   const to = typeof body?.to === "string" ? body.to : "id";
   if (!LANGS.has(to)) return res.status(400).json({ success: false, error: "Bahasa tujuan tidak didukung" });
   if (!Array.isArray(body?.lines) || !body.lines.length) {
@@ -130,7 +118,6 @@ export default async function handler(req, res) {
   try {
     await translateAll(items, to, out, Date.now() + BUDGET_MS);
     if (items.length && !out.some(Boolean)) {
-      console.error("[translate] all sources failed", items.length, "lines to", to);
       return res.status(502).json({ success: false, error: "Sumber terjemahan tidak merespons" });
     }
     return res.status(200).json({ success: true, lines: out });
