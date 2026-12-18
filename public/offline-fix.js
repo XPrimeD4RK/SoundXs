@@ -1,15 +1,11 @@
 /*
- * SoundXs - perbaikan DOWNLOAD & OFFLINE (file tambahan, tidak mengubah kode player).
- * Dimuat SETELAH script utama; hanya menggantikan fungsi downloadTrackById.
- * Penyimpanan memakai IndexedDB "sp_offline" / store "audio" / key = String(id),
- * sama persis dengan yang dibaca playTrack() untuk memutar lagu offline.
+ * SoundXs - perbaikan DOWNLOAD & OFFLINE dengan dukungan JWT 1 menit.
  */
 (function () {
   "use strict";
   const root = typeof window !== "undefined" ? window : globalThis;
   const MIN_BYTES = 20000;
 
-  /* ---------- IndexedDB (kompatibel dengan punya index.html) ---------- */
   function idbOpen() {
     return new Promise((res, rej) => {
       const q = indexedDB.open("sp_offline", 1);
@@ -32,7 +28,6 @@
   const dbPut = (id, blob) => idb("readwrite", s => s.put(blob, String(id)));
   const dbDel = (id) => idb("readwrite", s => s.delete(String(id)));
 
-  /* ---------- fetch helpers ---------- */
   function audioMime(headerType, hint) {
     const h = String(headerType || "").split(";")[0].trim().toLowerCase();
     if (/^audio\//.test(h)) return h;
@@ -40,12 +35,20 @@
     return /^audio\//.test(k) ? k : "audio/mpeg";
   }
 
+  async function apiAwareFetch(url) {
+    const isInternalApi = typeof url === "string" && url.startsWith("/api/");
+    if (isInternalApi && root.apiClient && typeof root.apiClient.authFetch === "function") {
+      return root.apiClient.authFetch(url, { cache: "no-store" });
+    }
+    return fetch(url, { cache: "no-store" });
+  }
+
   async function fetchRetry(url, tries) {
     tries = tries || 3;
     let err;
     for (let i = 0; i < tries; i++) {
       try {
-        const r = await fetch(url, { cache: "no-store" });
+        const r = await apiAwareFetch(url);
         if (!r.ok) {
           let detail = "";
           try { const j = await r.clone().json(); detail = j.error || ""; if (j.upstream_status) detail += " [SoundCloud " + j.upstream_status + "]"; } catch (_) {}
@@ -63,7 +66,6 @@
     throw err;
   }
 
-  // Lagu satu file (progressive)
   async function fetchFileBlob(url, onProgress, mimeHint) {
     const r = await fetchRetry(url);
     const type = r.headers.get("content-type") || "";
@@ -82,14 +84,13 @@
     return blob;
   }
 
-  // Lagu HLS: ambil playlist, unduh semua segmen berurutan, sambung jadi satu file
   async function fetchHlsBlob(url, onProgress, mimeHint) {
     let r = await fetchRetry(url);
     let text = await r.text();
     let base = r.url || url;
     if (!/^#EXTM3U/.test(text.trim())) throw new Error("Playlist HLS tidak valid");
 
-    if (/#EXT-X-STREAM-INF/.test(text)) {            // master playlist -> varian pertama
+    if (/#EXT-X-STREAM-INF/.test(text)) {
       const v = text.split(/\r?\n/).find(l => l && !l.startsWith("#"));
       if (!v) throw new Error("Varian HLS tidak ditemukan");
       base = new URL(v, base).toString();
@@ -106,10 +107,12 @@
     for (const l of lines) if (!l.startsWith("#")) urls.push(new URL(l, base).toString());
     if (!urls.length) throw new Error("Playlist HLS kosong");
 
-    // segmen: langsung dari CDN; kalau diblok browser (CORS) lewat /api/dl
     const getSeg = async (u) => {
-      try { return await fetchRetry(u, 3); }
-      catch (e) {
+      try {
+        const parsed = new URL(u);
+        if (parsed.protocol !== "https:") throw new Error("URL segmen tidak aman");
+        return await fetchRetry(u, 3);
+      } catch (e) {
         if (e.noRetry) throw e;
         return await fetchRetry("/api/dl?url=" + encodeURIComponent(u), 2);
       }
@@ -137,9 +140,8 @@
     return blob;
   }
 
-  root.__spDl = { fetchHlsBlob, fetchFileBlob, audioMime }; // untuk pengujian
+  root.__spDl = { fetchHlsBlob, fetchFileBlob, audioMime };
 
-  /* ---------- pengganti downloadTrackById ---------- */
   if (typeof state === "undefined" || typeof apiClient === "undefined" || typeof toast !== "function") return;
   if (typeof indexedDB === "undefined") return;
 
@@ -163,7 +165,6 @@
       if (!navigator.onLine) return toast("Kamu sedang offline, tidak bisa mengunduh");
       const raw = apiClient.getStreamUrl(t);
       if (!raw) return toast("Lagu ini tidak punya stream yang bisa disimpan");
-      // aturan yang sama dengan player: URL berisi "hls" = HLS
       const isHls = raw.includes("hls") || t.stream_type === "hls";
       busy.add(t.id);
       try {
@@ -180,7 +181,8 @@
         let blob;
         try { blob = await run(cid); }
         catch (e1) {
-          if (/\b(401|403|502)\b/.test(e1.message)) {         // client_id kedaluwarsa
+          if (/\b(401|403|502)\b/.test(e1.message)) {
+            if (typeof apiClient.getToken === "function") await apiClient.getToken(true);
             cid = await apiClient.getCredentials(true);
             blob = await run(cid);
           } else throw e1;

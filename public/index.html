@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="google-site-verification" content="D1oUHv6dGj1dX7cihsmCFHur-ww9WxDmfzoywawpfPI" />
+<meta name="google-site-verification" content="D1oUHv6dGj1dX7cihsmCFHur-ww9WxDmfzoywawpfPI">
 <meta name="theme-color" content="#121212">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -1138,6 +1138,8 @@ window.addEventListener("load", async () => {
   } catch {}
 });
 </script>
+</head>
+<body>
 
 <div id="app">
   <!-- Dynamic Island — Enhanced iOS & Android -->
@@ -1806,7 +1808,7 @@ function esc(s) {
 function isSafeDataUri(value, expectedKind) {
   if (typeof value !== "string") return false;
   const re = expectedKind === "image"
-    ? /^data:image\/(png|jpe?g|gif|webp|bmp|svg\+xml);base64,[A-Za-z0-9+/]+=*$/
+    ? /^data:image\/(png|jpe?g|gif|webp|bmp);base64,[A-Za-z0-9+/]+=*$/
     : /^data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+=*$/i;
   return re.test(value) && value.length < 700000;
 }
@@ -2673,6 +2675,10 @@ async function playTrack(idx, opts = {}) {
   }
   let streamUrl = `/api/stream?url=${encodeURIComponent(raw)}&client_id=${encodeURIComponent(clientId)}`;
   if (t.track_authorization) streamUrl += `&track_authorization=${encodeURIComponent(t.track_authorization)}`;
+  if (typeof apiClient.appendTokenToUrl === "function") {
+    try { streamUrl = await apiClient.appendTokenToUrl(streamUrl); } catch { toast("Gagal membuat token keamanan."); return; }
+    if (myToken !== hlsToken) return;
+  }
 
   if (hlsPlayer) { try { hlsPlayer.destroy(); } catch {} hlsPlayer = null; }
 
@@ -2883,7 +2889,7 @@ async function ensureTranslation() {
   state.lyricTrLoading = true;
   renderLyricLines();
   try {
-    const r = await fetch("/api/translate", {
+    const r = await (apiClient.authFetch ? apiClient.authFetch : fetch)("/api/translate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ lines: texts, to: lang }),
@@ -2987,7 +2993,7 @@ function fetchLyricsForOffline(t) {
   if (!t || !navigator.onLine || loadLyricCache(t.id)) return;
   const dur = Math.round((t.duration || 0) / 1000);
   const qs = new URLSearchParams({ title: t.title || "", artist: (t.user && t.user.username) || "", duration: String(dur || 0) });
-  fetch("/api/lyrics?" + qs.toString(), { cache: "no-store" })
+  (apiClient.authFetch ? apiClient.authFetch : fetch)("/api/lyrics?" + qs.toString(), { cache: "no-store" })
     .then(r => r.json())
     .then(d => { if (d && d.success && Array.isArray(d.lines) && d.lines.length) saveLyricCache(t.id, d); })
     .catch(() => {});
@@ -3134,7 +3140,7 @@ async function fetchLyrics(manual) {
   if (manual) qs.set("q", String(manual).slice(0, 120));
 
   try {
-    const r = await fetch("/api/lyrics?" + qs.toString(), { cache: "no-store" });
+    const r = await (apiClient.authFetch ? apiClient.authFetch : fetch)("/api/lyrics?" + qs.toString(), { cache: "no-store" });
     const d = await r.json();
     if (myReq !== lyricReq) return;
     if (!d.success || !Array.isArray(d.lines) || !d.lines.length) throw new Error("kosong");
@@ -3166,7 +3172,7 @@ async function refreshLyricsInBackground(t, token) {
   try {
     const dur = Math.round((t.duration || 0) / 1000);
     const qs = new URLSearchParams({ title: t.title || "", artist: (t.user && t.user.username) || "", duration: String(dur || 0) });
-    const r = await fetch("/api/lyrics?" + qs.toString(), { cache: "no-store" });
+    const r = await (apiClient.authFetch ? apiClient.authFetch : fetch)("/api/lyrics?" + qs.toString(), { cache: "no-store" });
     const d = await r.json();
     if (token !== lyricReq) return;
     if (!d.success || !Array.isArray(d.lines) || !d.lines.length) return;
@@ -3584,6 +3590,7 @@ async function downloadTrackById(trackId) {
       const cid = apiClient.clientId || await apiClient.getCredentials();
       let url = `/api/stream?url=${encodeURIComponent(raw)}&client_id=${encodeURIComponent(cid)}`;
       if (t.track_authorization) url += `&track_authorization=${encodeURIComponent(t.track_authorization)}`;
+      if (typeof apiClient.appendTokenToUrl === "function") url = await apiClient.appendTokenToUrl(url);
       let lastStep = -1;
       const prog = p => { const step = Math.floor(p * 10); if (step !== lastStep) { lastStep = step; toast("Mengunduh " + Math.round(p * 100) + "%"); } };
       toast("Mengunduh...");
@@ -3599,7 +3606,7 @@ async function downloadTrackById(trackId) {
         try {
           const dur = Math.round((t.duration || 0) / 1000);
           const qs = new URLSearchParams({ title: t.title || "", artist: (t.user && t.user.username) || "", duration: String(dur || 0) });
-          const lr = await fetch("/api/lyrics?" + qs.toString(), { cache: "no-store" });
+          const lr = await (apiClient.authFetch ? apiClient.authFetch : fetch)("/api/lyrics?" + qs.toString(), { cache: "no-store" });
           const ld = await lr.json();
           if (ld && ld.success && Array.isArray(ld.lines) && ld.lines.length) saveLyricCache(t.id, ld);
         } catch {}
@@ -4673,7 +4680,7 @@ async function fetchExternalPlaylist(raw){
     return {success:true,name:p.title,tracks:(detail.collection||[]).map(t=>({title:t.title,artist:t.user?.username||''}))};
   }
   if(isHost('spotify.com')||isHost('deezer.com')||isHost('youtube.com')||isHost('music.apple.com')){
-    const r=await fetch('/api/import-playlist?url='+encodeURIComponent(url));
+    const r=await (apiClient.authFetch ? apiClient.authFetch : fetch)('/api/import-playlist?url='+encodeURIComponent(url));
     const d=await r.json().catch(()=>({}));
     if(!r.ok||!d.success)throw new Error(d.error||'Gagal membaca playlist.');
     return d;
@@ -4708,7 +4715,7 @@ async function startExternalPlaylistImport(){
     externalImportTracks=matched;
     document.getElementById('externalPlaylistName').value=externalImportName;
     const results=document.getElementById('externalImportResults');
-    results.innerHTML=`<div class="rounded-xl bg-white/[0.05] p-3"><p class="font-semibold text-[13px] mb-1">${matched.length} lagu cocok</p><p class="text-[11px] text-white/45 mb-3">${skipped+(data.tracks.length-sourceTracks.length)} lagu tidak ditemukan atau dilewati. Maksimal 100 lagu per import.</p>${matched.slice(0,8).map(t=>`<div class="flex items-center gap-2 py-1"><img src="${esc(t.artwork_url||'')}" class="w-8 h-8 rounded object-cover" onerror="this.style.display='none'"><span class="text-[11px] truncate">${esc(t.title)} · ${esc(t.user?.username||'')}</span></div>`).join('')}${matched.length>8?`<p class="text-[10px] text-white/40 mt-2">+${matched.length-8} lagu lainnya</p>`:''}</div>`;
+    results.innerHTML=`<div class="rounded-xl bg-white/[0.05] p-3"><p class="font-semibold text-[13px] mb-1">${matched.length} lagu cocok</p><p class="text-[11px] text-white/45 mb-3">${skipped+(data.tracks.length-sourceTracks.length)} lagu tidak ditemukan atau dilewati. Maksimal 100 lagu per import.</p>${matched.slice(0,8).map(t=>`<div class="flex items-center gap-2 py-1"><img src="${esc(/^https?:\/\//i.test(t.artwork_url||'')?t.artwork_url:'')}" class="w-8 h-8 rounded object-cover" onerror="this.style.display='none'"><span class="text-[11px] truncate">${esc(t.title)} · ${esc(t.user?.username||'')}</span></div>`).join('')}${matched.length>8?`<p class="text-[10px] text-white/40 mt-2">+${matched.length-8} lagu lainnya</p>`:''}</div>`;
     results.classList.remove('hidden');
     if(matched.length)document.getElementById('externalImportSave').classList.remove('hidden');
     status.textContent=matched.length?'Selesai. Periksa hasil lalu simpan ke Library.':'Tidak ada lagu yang cocok dengan katalog SoundXs.';

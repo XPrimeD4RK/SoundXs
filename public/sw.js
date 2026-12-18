@@ -1,16 +1,36 @@
-// SoundXs Service Worker — App-grade PWA
-// v26: lirik ikut tersimpan offline, perbaikan audio recovery
-// v25: push notification, background sync, shortcut handler, offline full
-const CACHE     = "soundxs-v27";
+// SoundXs Service Worker — Hardened PWA
+const CACHE = "soundxs-v28";
 const AUDIO_CACHE = "soundxs-audio-v1";
-const LOCAL     = ["/", "/index.html", "/soundxs-api-client.js", "/audio.js",
-                   "/manifest.json", "/favicon.ico", "/favicon-32x32.png",
-                   "/android-chrome-192x192.png", "/android-chrome-512x512.png",
-                   "/apple-touch-icon.png", "/offline.html"];
-const CDN_HOSTS = ["cdn.tailwindcss.com","unpkg.com","cdn.jsdelivr.net",
-                   "cdnjs.cloudflare.com","fonts.googleapis.com","fonts.gstatic.com"];
+const LOCAL = [
+  "/",
+  "/index.html",
+  "/soundxs-api-client.js",
+  "/audio.js",
+  "/icons.js",
+  "/offline-fix.js",
+  "/manifest.json",
+  "/offline.html",
+];
+const CDN_HOSTS = [
+  "cdn.tailwindcss.com",
+  "unpkg.com",
+  "cdn.jsdelivr.net",
+  "cdnjs.cloudflare.com",
+  "fonts.googleapis.com",
+  "fonts.gstatic.com",
+];
+const ALLOWED_AUDIO_HOST_RE = /(^|\.)(sndcdn\.com|soundcloud\.cloud|soundcloud\.com)$/i;
 
-/* ── INSTALL ────────────────────────────────────────────── */
+function isAllowedCacheAudioUrl(raw) {
+  try {
+    const u = new URL(raw, self.location.origin);
+    if (u.origin === self.location.origin) return u.pathname.startsWith("/api/audio");
+    return u.protocol === "https:" && ALLOWED_AUDIO_HOST_RE.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
 self.addEventListener("install", (e) => {
   e.waitUntil((async () => {
     const c = await caches.open(CACHE);
@@ -19,7 +39,6 @@ self.addEventListener("install", (e) => {
   self.skipWaiting();
 });
 
-/* ── ACTIVATE ───────────────────────────────────────────── */
 self.addEventListener("activate", (e) => {
   e.waitUntil((async () => {
     const keys = await caches.keys();
@@ -30,7 +49,6 @@ self.addEventListener("activate", (e) => {
   })());
 });
 
-/* ── FETCH ──────────────────────────────────────────────── */
 function putCopy(req, res) {
   if (res && (res.ok || res.type === "opaque")) {
     const copy = res.clone();
@@ -44,18 +62,31 @@ self.addEventListener("fetch", (e) => {
   if (req.method !== "GET" || req.headers.has("range")) return;
   const url = new URL(req.url);
 
-  // Audio offline cache — kalau sudah di-cache, serve langsung
-  if (url.pathname.startsWith("/api/audio") || req.destination === "audio") {
+  // Kirim shortcut ke tab terbuka tanpa memasang fetch listener ganda
+  if (url.origin === location.origin && url.searchParams.has("shortcut")) {
+    const shortcut = url.searchParams.get("shortcut");
+    e.waitUntil(
+      clients.matchAll({ type: "window" }).then(cs => {
+        if (cs.length) cs[0].postMessage({ type: "shortcut", value: shortcut });
+      })
+    );
+  }
+
+  // Jangan pernah cache respons /api/
+  if (url.origin === location.origin && url.pathname.startsWith("/api/")) return;
+
+  // Audio offline cache
+  if (req.destination === "audio" && isAllowedCacheAudioUrl(req.url)) {
     e.respondWith(
-      caches.match(req).then(hit => hit || fetch(req).catch(() => Response.error()))
+      caches.open(AUDIO_CACHE).then(c => c.match(req).then(hit => hit || fetch(req).catch(() => Response.error())))
     );
     return;
   }
 
-  // CDN & cover art
+  // CDN & cover art SoundCloud
   if (url.origin !== location.origin) {
     const isCdn = CDN_HOSTS.includes(url.hostname);
-    const isArt = req.destination === "image" && /sndcdn\.com$/.test(url.hostname);
+    const isArt = req.destination === "image" && /sndcdn\.com$/i.test(url.hostname);
     if (!isCdn && !isArt) return;
     e.respondWith(
       caches.match(req).then(hit => {
@@ -66,9 +97,7 @@ self.addEventListener("fetch", (e) => {
     return;
   }
 
-  if (url.pathname.startsWith("/api/")) return;
-
-  // App shell & halaman: network-first, fallback cache
+  // App shell: network-first, fallback cache
   e.respondWith(
     fetch(req).then(r => putCopy(req, r)).catch(async () => {
       const hit = await caches.match(req, { ignoreSearch: true });
@@ -84,46 +113,37 @@ self.addEventListener("fetch", (e) => {
   );
 });
 
-/* ── PUSH NOTIFICATION ──────────────────────────────────── */
 self.addEventListener("push", (e) => {
-  let data = { title: "SoundXs", body: "Ada notifikasi baru", icon: "/android-chrome-192x192.png" };
+  let data = { title: "SoundXs", body: "Ada notifikasi baru", icon: "/avatar.jpg" };
   try { if (e.data) data = { ...data, ...e.data.json() }; } catch {}
   e.waitUntil(
-    self.registration.showNotification(data.title, {
-      body:    data.body,
-      icon:    data.icon || "/android-chrome-192x192.png",
-      badge:   "/favicon-32x32.png",
-      image:   data.image,
-      tag:     data.tag || "soundxs-push",
-      data:    data,
-      actions: data.actions || [],
-      silent:  false,
+    self.registration.showNotification(String(data.title || "SoundXs").slice(0, 80), {
+      body: String(data.body || "").slice(0, 200),
+      icon: typeof data.icon === "string" && data.icon.startsWith("/") ? data.icon : "/avatar.jpg",
+      tag: data.tag || "soundxs-push",
+      data,
+      actions: Array.isArray(data.actions) ? data.actions.slice(0, 2) : [],
+      silent: false,
       vibrate: [100, 50, 100],
     })
   );
 });
 
-/* ── NOTIFICATION CLICK ─────────────────────────────────── */
 self.addEventListener("notificationclick", (e) => {
   e.notification.close();
-  const action  = e.action;
+  const action = e.action;
   const payload = e.notification.data || {};
-
   e.waitUntil(
     clients.matchAll({ type: "window", includeUncontrolled: true }).then(cs => {
-      // Coba fokus window yang sudah ada
       const existing = cs.find(c => c.url.includes(self.registration.scope));
-      const target   = existing || cs[0];
-
+      const target = existing || cs[0];
       const msg = { type: "notif-action", action, payload };
-
       if (target) {
         target.focus();
         target.postMessage(msg);
       } else {
-        // Buka window baru kalau tidak ada yang terbuka
         let openUrl = "/";
-        if (action === "search")  openUrl = "/?shortcut=search";
+        if (action === "search") openUrl = "/?shortcut=search";
         if (action === "library") openUrl = "/?shortcut=library";
         clients.openWindow(openUrl).then(c => { if (c) c.postMessage(msg); });
       }
@@ -131,39 +151,24 @@ self.addEventListener("notificationclick", (e) => {
   );
 });
 
-/* ── BACKGROUND SYNC ────────────────────────────────────── */
 self.addEventListener("sync", (e) => {
   if (e.tag === "soundxs-sync-likes") {
-    e.waitUntil(syncPendingLikes());
+    e.waitUntil(clients.matchAll().then(cs => cs.forEach(c => c.postMessage({ type: "bg-sync", tag: e.tag }))));
   }
 });
 
-async function syncPendingLikes() {
-  // placeholder — sync likes yang gagal saat offline
-  const cs = await clients.matchAll();
-  cs.forEach(c => c.postMessage({ type: "bg-sync", tag: "soundxs-sync-likes" }));
-}
-
-/* ── PERIODIC BACKGROUND SYNC ───────────────────────────── */
 self.addEventListener("periodicsync", (e) => {
   if (e.tag === "soundxs-refresh-picks") {
-    e.waitUntil(refreshPicksInBackground());
+    e.waitUntil(clients.matchAll().then(cs => cs.forEach(c => c.postMessage({ type: "periodic-sync", tag: e.tag }))));
   }
 });
 
-async function refreshPicksInBackground() {
-  const cs = await clients.matchAll();
-  cs.forEach(c => c.postMessage({ type: "periodic-sync", tag: "soundxs-refresh-picks" }));
-}
-
-/* ── MESSAGE (dari halaman) ─────────────────────────────── */
 self.addEventListener("message", (e) => {
   if (!e.data) return;
 
-  // Cache audio track untuk offline
   if (e.data.type === "CACHE_AUDIO") {
     const { url, trackId } = e.data;
-    if (!url || !trackId) return;
+    if (!url || !trackId || !isAllowedCacheAudioUrl(url)) return;
     caches.open(AUDIO_CACHE).then(async c => {
       try {
         const existing = await c.match(url);
@@ -173,16 +178,16 @@ self.addEventListener("message", (e) => {
           await c.put(url, res);
           e.source && e.source.postMessage({ type: "AUDIO_CACHED", trackId, cached: true });
         }
-      } catch(err) {
+      } catch (err) {
         e.source && e.source.postMessage({ type: "AUDIO_CACHE_FAIL", trackId, error: err.message });
       }
     });
     return;
   }
 
-  // Cek apakah audio sudah di-cache
   if (e.data.type === "CHECK_AUDIO_CACHE") {
     const { url, trackId } = e.data;
+    if (!url || !isAllowedCacheAudioUrl(url)) return;
     caches.open(AUDIO_CACHE).then(async c => {
       const hit = await c.match(url);
       e.source && e.source.postMessage({ type: "AUDIO_CACHE_STATUS", trackId, cached: !!hit });
@@ -190,9 +195,9 @@ self.addEventListener("message", (e) => {
     return;
   }
 
-  // Hapus audio dari cache
   if (e.data.type === "DELETE_AUDIO_CACHE") {
     const { url, trackId } = e.data;
+    if (!url || !isAllowedCacheAudioUrl(url)) return;
     caches.open(AUDIO_CACHE).then(async c => {
       await c.delete(url);
       e.source && e.source.postMessage({ type: "AUDIO_CACHE_DELETED", trackId });
@@ -201,17 +206,4 @@ self.addEventListener("message", (e) => {
   }
 
   if (e.data.type === "SKIP_WAITING") self.skipWaiting();
-});
-
-/* ── SHARE TARGET ───────────────────────────────────────── */
-self.addEventListener("fetch", (e) => {
-  const url = new URL(e.request.url);
-  if (url.searchParams.has("shortcut")) {
-    const shortcut = url.searchParams.get("shortcut");
-    e.waitUntil(
-      clients.matchAll({ type: "window" }).then(cs => {
-        if (cs.length) cs[0].postMessage({ type: "shortcut", value: shortcut });
-      })
-    );
-  }
 });
