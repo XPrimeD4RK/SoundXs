@@ -116,11 +116,19 @@
   .full-player {
     position: fixed; inset: 0; z-index: 200; background:#0b0e12;
     transform: translateY(100%);
-    transition: transform .48s cubic-bezier(.32,.72,.25,1);
-    will-change: transform;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: transform .36s cubic-bezier(.22,1,.36,1), opacity .24s ease, visibility .36s;
     overflow: hidden;
   }
-  .full-player.show { transform: translateY(0); }
+  .full-player.show {
+    transform: translateY(0);
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    will-change: transform;
+  }
 
   .ambient-blur {
     position: absolute; inset: -20%;
@@ -733,7 +741,6 @@
     -webkit-backdrop-filter: blur(20px) saturate(160%); backdrop-filter: blur(20px) saturate(160%);
     border-bottom: 1px solid rgba(255,255,255,.08) !important;
   }
-  body:not(.ui-original) input { -webkit-backdrop-backdrop-}
   body:not(.ui-original) .sm-icon { background: rgba(255,255,255,.08) !important; border-radius: 12px; }
 
   /* press: permukaan kaca menekan dan mantul */
@@ -881,6 +888,94 @@
   svg.ic { flex-shrink: 0; display: inline-block; vertical-align: middle; }
   /* Fokus keyboard */
   :focus-visible { outline:2px solid var(--a2); outline-offset:2px; }
+
+  /* ===== CLEAN UI + SMOOTH SCROLL + BUG FIXES ===== */
+  html {
+    scroll-behavior: smooth;
+    -webkit-overflow-scrolling: touch;
+  }
+  body {
+    background: #101114 !important;
+  }
+  /* Pastikan mini player tidak pernah muncul kalau belum ada lagu diputar */
+  body:not(.has-track) #miniPlayer {
+    display: none !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+    visibility: hidden !important;
+  }
+  /* Pastikan full player ("Sedang Diputar") tidak pernah naik sendiri saat scroll */
+  #fullPlayer:not(.show) {
+    display: none !important;
+  }
+  /* Tampilan biasa saja, tenang & bersih (matikan efek kaca/bayangan berat yang bikin bug) */
+  body:not(.ui-original)::before,
+  body:not(.ui-original)::after {
+    display: none !important;
+  }
+  body:not(.ui-original) .mini-card,
+  body:not(.ui-original) #toast {
+    background: #1a1c22 !important;
+    border: 1px solid rgba(255,255,255,.08) !important;
+    box-shadow: 0 8px 24px -10px rgba(0,0,0,.55) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  body:not(.ui-original) :is(.card,.wide-btn,.fav-box,.lib-card,.modal-card,.donate-card,.sup-row,.sm-item,.song-row,.search-playlist-card) {
+    background: #17191e !important;
+    background-image: none !important;
+    border: 1px solid rgba(255,255,255,.07) !important;
+    box-shadow: none !important;
+    transition: background-color .2s ease, border-color .2s ease, transform .2s ease !important;
+  }
+  body:not(.ui-original) :is(.card,.wide-btn,.fav-box,.lib-card,.modal-card,.mini-card,.sup-row,.sm-item):active {
+    transform: scale(.985);
+  }
+  /* Mini player selalu diam stabil di atas navbar saat scroll */
+  #miniPlayer {
+    bottom: 84px !important;
+    left: 0 !important;
+    right: 0 !important;
+    padding-left: 16px !important;
+    padding-right: 16px !important;
+    transition: opacity .22s ease !important;
+  }
+  #bottomNav {
+    justify-content: center !important;
+  }
+
+  /* ===== 2 SCROLL ANIMATIONS (Fade Up & Stagger) ===== */
+  .sa-fade-up {
+    opacity: 0;
+    transform: translate3d(0, 20px, 0);
+    transition: opacity .55s cubic-bezier(.22, 1, .36, 1), transform .55s cubic-bezier(.22, 1, .36, 1);
+    will-change: opacity, transform;
+  }
+  .sa-fade-up.sa-visible {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    will-change: auto;
+  }
+
+  .sa-stagger > * {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0);
+    transition: opacity .48s cubic-bezier(.22, 1, .36, 1), transform .48s cubic-bezier(.22, 1, .36, 1);
+    transition-delay: var(--sa-delay, 0ms);
+  }
+  .sa-stagger.sa-visible > * {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    .sa-fade-up, .sa-stagger > * {
+      opacity: 1 !important;
+      transform: none !important;
+      transition: none !important;
+    }
+  }
 </style>
 
 <!-- JSON-LD Structured Data -->
@@ -2001,9 +2096,8 @@ function initNav() {
     requestAnimationFrame(() => {
       ticking = false;
       const y = window.scrollY || document.documentElement.scrollTop || 0;
-      if (!MAIN_TABS.includes(state.view)) setNavMinimized(false);
-      else if (y > lastY + 8 && y > 60) setNavMinimized(true);
-      else if (y < lastY - 8 || y < 28) setNavMinimized(false);
+      // Biarkan navbar & mini player stabil di posisinya saat scroll (tidak lompat/naik sendiri)
+      setNavMinimized(false);
       lastY = y;
     });
   }, { passive: true });
@@ -2615,6 +2709,7 @@ async function playTrack(idx, opts = {}) {
   state.currentTrack = t;
   if (typeof window.spUpdateMediaSession === "function") window.spUpdateMediaSession(t);
 
+  document.body.classList.add("has-track");
   document.getElementById("miniPlayer").classList.remove("hidden");
   document.getElementById("miniPlayer").style.display = "";
   document.getElementById("miniTitle").textContent = t.title || "Unknown";
@@ -2790,7 +2885,11 @@ function closePlayer() {
   audio.pause();
   audio.src = "";
   if (hlsPlayer) { try { hlsPlayer.destroy(); } catch {} hlsPlayer = null; }
+  document.body.classList.remove("has-track");
   document.getElementById("miniPlayer").classList.add("hidden");
+  document.getElementById("miniPlayer").style.display = "none";
+  const fpEl = document.getElementById("fullPlayer");
+  if (fpEl) { fpEl.classList.remove("show"); document.body.style.overflow = ""; }
   state.currentTrack = null;
   setPlayIcon(false);
   try { stopPan8d(); } catch {}
@@ -2801,14 +2900,17 @@ function closePlayer() {
 function openFullPlayer() {
   if (!state.currentTrack) return toast('Belum ada lagu diputar');
   const fp = document.getElementById("fullPlayer");
+  if (!fp) return;
+  fp.style.display = "block";
+  void fp.offsetHeight;
   fp.classList.add("show");
   document.body.style.overflow = "hidden";
-  // Jika sudah di tab lirik, nyalakan loop
   if (lyricPanelVisible()) startLyricLoop();
 }
 
 function closeFullPlayer() {
   const fp = document.getElementById("fullPlayer");
+  if (!fp) return;
   fp.classList.remove("show");
   fp.classList.remove("lyrics-mode");
   document.body.style.overflow = "";
@@ -4732,5 +4834,99 @@ function saveExternalImportedPlaylist(){
 }
 </script>
 
+
+<script>
+/* Scroll animations: 1. Fade Up, 2. Stagger (GPU transform + opacity, smooth & ringan) */
+(function () {
+  "use strict";
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const STAGGER_CONTAINERS = [
+    "#quickPicksGrid",
+    "#recentGrid",
+    "#searchResults",
+    "#likedList",
+    "#libraryPlaylists",
+    "#libraryArtists",
+    "#offlineList"
+  ];
+  const FADE_SELECTORS = [
+    ".view > div",
+    ".view > section"
+  ];
+
+  let io = null;
+  if (!reduced && "IntersectionObserver" in window) {
+    io = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        entry.target.classList.add("sa-visible");
+        io.unobserve(entry.target);
+      }
+    }, { threshold: 0.08, rootMargin: "0px 0px -24px 0px" });
+  }
+
+  function reveal(el) {
+    if (reduced || !io) {
+      el.classList.add("sa-visible");
+      return;
+    }
+    const r = el.getBoundingClientRect();
+    if (r.top < window.innerHeight * 0.96 && r.bottom >= 0) {
+      el.classList.add("sa-visible");
+    } else {
+      io.observe(el);
+    }
+  }
+
+  function tagAnimations() {
+    // 1. Fade Up untuk blok/section utama
+    document.querySelectorAll(FADE_SELECTORS.join(",")).forEach((el) => {
+      if (el.id === "miniPlayer" || el.id === "bottomNav" || el.id === "fullPlayer") return;
+      if (!el.classList.contains("sa-fade-up") && !el.classList.contains("sa-stagger")) {
+        el.classList.add("sa-fade-up");
+      }
+      if (!el.classList.contains("sa-visible")) reveal(el);
+    });
+
+    // 2. Stagger untuk daftar/grid kartu lagu & playlist
+    STAGGER_CONTAINERS.forEach((sel) => {
+      const container = document.querySelector(sel);
+      if (!container) return;
+      container.classList.add("sa-stagger");
+      Array.from(container.children).forEach((child, idx) => {
+        const delay = Math.min(idx, 8) * 55;
+        child.style.setProperty("--sa-delay", delay + "ms");
+      });
+      if (container.children.length > 0) {
+        container.classList.remove("sa-visible");
+        requestAnimationFrame(() => reveal(container));
+      }
+    });
+  }
+
+  let debounce = 0;
+  function scheduleTag() {
+    clearTimeout(debounce);
+    debounce = setTimeout(tagAnimations, 60);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", tagAnimations);
+  } else {
+    tagAnimations();
+  }
+
+  // Pantau list dinamis (hasil search, quick picks, library) agar animasi Stagger ikut jalan
+  if ("MutationObserver" in window) {
+    const mo = new MutationObserver(scheduleTag);
+    const app = document.getElementById("app") || document.body;
+    mo.observe(app, { childList: true, subtree: false });
+    STAGGER_CONTAINERS.forEach((sel) => {
+      const el = document.querySelector(sel);
+      if (el) mo.observe(el, { childList: true });
+    });
+  }
+})();
+</script>
 </body>
 </html>
