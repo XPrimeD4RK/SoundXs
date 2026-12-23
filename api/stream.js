@@ -1,3 +1,8 @@
+/*
+Scrape by xs0ciety505/xs0cietyHUB
+t.me/xs0cietyHUB
+wa.me/9779845668812
+*/
 // api/stream.js
 import { rateLimit } from "../lib/ratelimit.js";
 import {

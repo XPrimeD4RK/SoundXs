@@ -1,3 +1,8 @@
+/*
+Scrape by xs0ciety505/xs0cietyHUB
+t.me/xs0cietyHUB
+wa.me/9779845668812
+*/
 // api/get-credentials.js
 // Ambil client_id SoundCloud: env var dulu, lalu scrape bundle JS SoundCloud.
 // Dilindungi JWT 1 menit & Origin check agar client_id tidak di-scrape bebas.
