@@ -142,6 +142,43 @@
   }
   window.toast = toast;
 
+  function canAnimate() {
+    return typeof window.gsap !== "undefined"
+      && !(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+  function animateView(target) {
+    if (!canAnimate() || !target) return;
+    window.gsap.fromTo(target, { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: 0.28, ease: "power2.out", clearProps: "transform" });
+    const cards = target.querySelectorAll(".recent-card, .stats-strip, .profile-card, .settings-group, .dev-card");
+    if (cards.length) {
+      window.gsap.fromTo(cards, { opacity: 0, y: 12 }, { opacity: 1, y: 0, duration: 0.34, stagger: 0.045, ease: "power2.out", clearProps: "transform" });
+    }
+  }
+  function animateTrackRows(container) {
+    if (!canAnimate() || !container) return;
+    const rows = container.querySelectorAll(".track-row");
+    if (!rows.length) return;
+    window.gsap.fromTo(Array.from(rows).slice(0, 14),
+      { opacity: 0, y: 8 },
+      { opacity: 1, y: 0, duration: 0.26, stagger: 0.024, ease: "power2.out", clearProps: "transform" }
+    );
+  }
+  function animateMiniEnter() {
+    const mini = document.getElementById("miniPlayer");
+    if (!canAnimate() || !mini) return;
+    window.gsap.fromTo(mini, { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.3, ease: "power3.out", clearProps: "transform" });
+  }
+  function animateArtSwap() {
+    const art = document.getElementById("fpArt");
+    if (!canAnimate() || !art) return;
+    window.gsap.fromTo(art, { scale: 0.95, opacity: 0.72 }, { scale: 1, opacity: 1, duration: 0.32, ease: "power2.out", clearProps: "transform" });
+  }
+  function animateModalSheet() {
+    const box = document.getElementById("modalContent");
+    if (!canAnimate() || !box) return;
+    window.gsap.fromTo(box, { opacity: 0, y: 22, scale: 0.98 }, { opacity: 1, y: 0, scale: 1, duration: 0.26, ease: "power3.out", clearProps: "transform" });
+  }
+
   function icons(node) {
     if (window.lucide && typeof window.lucide.createIcons === "function") {
       window.lucide.createIcons(node ? { nodes: [node] } : undefined);
@@ -215,7 +252,7 @@
     state.view = name;
     document.querySelectorAll(".view").forEach(v => v.classList.add("hidden"));
     const target = document.getElementById(`view-${name}`);
-    if (target) target.classList.remove("hidden");
+    if (target) { target.classList.remove("hidden"); animateView(target); }
     document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.view === name));
     window.scrollTo({ top: 0, behavior: "instant" });
     if (name === "library") renderLibrary();
@@ -277,6 +314,7 @@
       `;
     }).join("");
     icons(el);
+    animateTrackRows(el);
   }
   window.renderTrackList = renderTrackList;
 
@@ -494,7 +532,7 @@
             <div class="saved-pl-cover"><img src="${esc(p.artwork_url || DEFAULT_ART)}" alt="" /></div>
             <div class="track-info">
               <h4 class="track-title">${esc(p.title)}</h4>
-              <p class="track-sub">${esc((p.user && p.user.username) || "SoundCloud")} · ${p.track_count || 0} lagu</p>
+              <p class="track-sub">${esc((p.user && p.user.username) || "Playlist")} · ${p.track_count || 0} lagu</p>
             </div>
             <i data-lucide="chevron-right" data-size="18"></i>
           </div>
@@ -558,7 +596,11 @@
     saveJson("sp_recent", t);
 
     document.body.classList.add("has-track");
-    document.getElementById("miniPlayer").classList.remove("hidden");
+    const miniEl = document.getElementById("miniPlayer");
+    const wasHidden = miniEl.classList.contains("hidden");
+    miniEl.classList.remove("hidden");
+    if (wasHidden) animateMiniEnter();
+    animateArtSwap();
 
     const art = getArt(t);
     const artist = getArtistName(t);
@@ -766,6 +808,10 @@
     document.getElementById("fpPanePlay").classList.toggle("hidden", tab !== "play");
     document.getElementById("fpPaneLyrics").classList.toggle("hidden", tab !== "lyrics");
     document.getElementById("fpPaneQueue").classList.toggle("hidden", tab !== "queue");
+    const activePane = document.getElementById(tab === "play" ? "fpPanePlay" : tab === "lyrics" ? "fpPaneLyrics" : "fpPaneQueue");
+    if (canAnimate() && activePane) {
+      window.gsap.fromTo(activePane, { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: 0.24, ease: "power2.out", clearProps: "transform" });
+    }
     if (tab === "lyrics") startLyricLoop();
     else stopLyricLoop();
     if (tab === "queue") renderQueue();
@@ -1136,6 +1182,7 @@
     box.innerHTML = html;
     bg.classList.remove("hidden");
     icons(box);
+    animateModalSheet();
   }
   window.closeModal = function () {
     document.getElementById("modalBackdrop").classList.add("hidden");
@@ -1237,14 +1284,16 @@
         <button class="menu-item" type="button" onclick="closeModal();openAddTrackModal(window._menuTrack)"><i data-lucide="list-plus" data-size="18"></i>Tambah ke playlist</button>
         <button class="menu-item" type="button" onclick="closeModal();if(window.downloadTrackById)downloadTrackById(window._menuTrack.id)"><i data-lucide="download" data-size="18"></i>${down ? "Hapus dari Offline" : "Simpan Offline"}</button>
         <button class="menu-item" type="button" onclick="closeModal();copyTrackLink(window._menuTrack)"><i data-lucide="link" data-size="18"></i>Salin tautan</button>
-        ${t.permalink_url ? `<a class="menu-item" href="${esc(t.permalink_url)}" target="_blank" rel="noopener"><i data-lucide="external-link" data-size="18"></i>Buka di SoundCloud</a>` : ""}
+
       </div>
     `);
   };
   window.openAddTrackModal = openAddTrackModal;
   window.copyTrackLink = function (t) {
-    const url = t && t.permalink_url ? t.permalink_url : location.href;
-    navigator.clipboard?.writeText(url).then(() => toast("Tautan disalin")).catch(() => toast("Gagal menyalin"));
+    const q = t ? `${t.title || ""} ${getArtistName(t)}`.trim() : "";
+    const base = location.origin && location.origin !== "null" ? location.origin : "https://soundxs.web.id";
+    const url = q ? `${base}/?q=${encodeURIComponent(q)}` : base;
+    navigator.clipboard?.writeText(url).then(() => toast("Tautan SoundXs disalin")).catch(() => toast("Gagal menyalin"));
   };
 
   // Import External Playlist Modal
@@ -1521,9 +1570,15 @@
     }
 
     if (navigator.onLine) {
-      loadHomePicks(true);
-      loadHomePlaylists();
-      loadHomeArtists();
+      const sharedQ = new URLSearchParams(location.search).get("q");
+      if (sharedQ && sharedQ.trim()) {
+        switchView("search");
+        useSearchQuery(sharedQ.trim());
+      } else {
+        loadHomePicks(true);
+        loadHomePlaylists();
+        loadHomeArtists();
+      }
     } else {
       document.getElementById("homePicksList").innerHTML = `<div class="empty-state"><h3>Kamu sedang offline</h3><p>Putar lagu yang sudah tersimpan di tab Koleksi → Offline.</p></div>`;
     }
