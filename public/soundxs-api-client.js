@@ -27,7 +27,6 @@
   }
 
   function isTokenFresh() {
-    // Refresh 8 detik sebelum kedaluwarsa supaya request tidak gagal di tengah jalan
     return !!jwtToken && Date.now() < (jwtExpMs - 8000);
   }
 
@@ -98,7 +97,11 @@
 
   async function requestSearch(params) {
     const id = await getCredentials();
-    const query = new URLSearchParams({ ...params, client_id: id });
+    const clean = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "") clean[k] = String(v);
+    }
+    const query = new URLSearchParams({ ...clean, client_id: id });
     let response = await authFetch(`${API}/search?${query}`, { headers: { Accept: "application/json" } });
     if (response.status === 401) {
       await getCredentials(true);
@@ -114,6 +117,18 @@
     return `${url}${sep}token=${encodeURIComponent(token)}`;
   }
 
+  function buildStreamUrl(track, cid) {
+    const raw = track && track.stream_url;
+    if (!raw || !cid) return null;
+    const params = new URLSearchParams({
+      url: raw,
+      client_id: cid,
+    });
+    if (track.id) params.set("track_id", String(track.id));
+    if (track.track_authorization) params.set("track_authorization", String(track.track_authorization));
+    return `${API}/stream?${params.toString()}`;
+  }
+
   window.apiClient = {
     get clientId() { return clientId; },
     set clientId(v) { clientId = v || null; },
@@ -121,7 +136,13 @@
     authFetch,
     appendTokenToUrl,
     getCredentials,
-    search(q) { return requestSearch({ q: String(q || "").trim(), type: "tracks" }); },
+    search(q, opts) {
+      return requestSearch({
+        q: String(q || "").trim(),
+        type: "tracks",
+        original_only: opts && opts.originalOnly ? "1" : "",
+      });
+    },
     searchPlaylists(q) { return requestSearch({ q: String(q || "").trim(), type: "playlists" }); },
     searchArtists(q) { return requestSearch({ q: String(q || "").trim(), type: "users" }); },
     getPlaylistTracks(id) { return requestSearch({ playlist_id: String(id), type: "tracks" }); },
@@ -129,6 +150,7 @@
       if (!track || !track.stream_url) return null;
       return track.stream_url;
     },
+    buildStreamUrl,
   };
 
   window.SoundXsAPI = function SoundXsAPI() { return window.apiClient; };
