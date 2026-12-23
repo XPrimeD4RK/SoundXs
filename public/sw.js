@@ -1,5 +1,5 @@
 // SoundXs Service Worker — Hardened PWA
-const CACHE = "soundxs-v30";
+const CACHE = "soundxs-v31";
 const AUDIO_CACHE = "soundxs-audio-v1";
 const LOCAL = [
   "/",

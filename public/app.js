@@ -1,3 +1,8 @@
+/*
+Scrape by xs0ciety505/xs0cietyHUB
+t.me/xs0cietyHUB
+wa.me/9779845668812
+*/
 (function () {
   "use strict";
 
@@ -674,7 +679,7 @@
         if (myToken !== playToken) return;
         audio.playbackRate = Number(state.eq.speed) || 1;
         audio.play().catch(err => {
-          if (err.name !== "AbortError") toast("Tekan tombol putar untuk mulai");
+          if (err.name === "NotAllowedError") { setPlayIcons(false); toast("Ketuk tombol putar untuk mulai"); }
         });
       });
       hlsPlayer.on(Hls.Events.ERROR, (_, data) => {
@@ -696,10 +701,13 @@
       }
       audio.play().catch(err => {
         if (err.name === "AbortError") return;
-        if (!opts.retried) {
-          playTrack(idx, { resumeAt: audio.currentTime || 0, forceRefreshCred: true, retried: true });
-        } else if (myToken === playToken) {
-          toast("Gagal memutar lagu");
+        if (err.name === "NotAllowedError") {
+          setPlayIcons(false);
+          toast("Ketuk tombol putar untuk mulai mendengarkan");
+          return;
+        }
+        if (myToken === playToken) {
+          toast("Gagal memutar lagu. Coba pilih versi lain.");
         }
       });
     }
@@ -880,6 +888,17 @@
   }
 
   // Audio events
+  let audioRetryToken = -1;
+  audio.addEventListener("error", () => {
+    if (!state.currentTrack || !audio.src) return;
+    if (audioRetryToken !== playToken) {
+      audioRetryToken = playToken;
+      playTrack(state.currentIndex, { resumeAt: audio.currentTime || 0, forceRefreshCred: true, retried: true });
+      return;
+    }
+    setPlayIcons(false);
+    toast("Stream audio tidak bisa dimuat saat ini");
+  });
   audio.addEventListener("play", () => setPlayIcons(true));
   audio.addEventListener("pause", () => setPlayIcons(false));
   audio.addEventListener("ended", () => {
@@ -1088,14 +1107,28 @@
       const r = await window.apiClient.authFetch(`/api/lyrics?${qs.toString()}`);
       const d = await r.json();
       if (token && token !== playToken) return;
-      if (!d || (!d.syncedLyrics && !d.plainLyrics && !d.synced && !d.plain)) {
+      const hasArrayLines = Array.isArray(d?.lines) && d.lines.length > 0;
+      const hasLegacy = !!(d?.syncedLyrics || d?.plainLyrics || (typeof d?.synced === "string" && d.synced) || d?.plain);
+      if (!d || d.success === false || (!hasArrayLines && !hasLegacy)) {
         document.getElementById("lyricsBody").innerHTML = `<div class="empty-state"><h3>Lirik belum tersedia</h3><p>Coba cari judul lagu secara manual.</p><button class="btn btn-secondary" onclick="openManualLyricsSearch()">Cari lirik</button></div>`;
         return;
       }
-      const syncedRaw = d.syncedLyrics || d.synced || "";
-      const plainRaw = d.plainLyrics || d.plain || "";
-      lyricsData.lines = syncedRaw ? parseLrc(syncedRaw) : [];
-      lyricsData.plain = plainRaw;
+      if (hasArrayLines) {
+        if (d.synced) {
+          lyricsData.lines = d.lines
+            .filter(l => l && typeof l.text === "string" && l.text.trim())
+            .map(l => ({ time: Number(l.time) || 0, text: l.text.trim() }));
+          lyricsData.plain = "";
+        } else {
+          lyricsData.lines = [];
+          lyricsData.plain = d.lines.map(l => (l && l.text) ? String(l.text) : "").filter(Boolean).join("\n");
+        }
+      } else {
+        const syncedRaw = d.syncedLyrics || (typeof d.synced === "string" ? d.synced : "");
+        const plainRaw = d.plainLyrics || d.plain || "";
+        lyricsData.lines = syncedRaw ? parseLrc(syncedRaw) : [];
+        lyricsData.plain = plainRaw;
+      }
       lyricsData.translated = [];
       renderLyricsBody();
       if (state.fpTab === "lyrics") startLyricLoop();
@@ -1161,10 +1194,11 @@
         const r = await window.apiClient.authFetch("/api/translate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ lines: lyricsData.lines.map(l => l.text), target: "id" }),
+          body: JSON.stringify({ lines: lyricsData.lines.map(l => l.text), to: "id" }),
         });
         const d = await r.json();
-        if (Array.isArray(d.translated)) lyricsData.translated = d.translated;
+        if (d && d.success !== false && Array.isArray(d.lines)) lyricsData.translated = d.lines;
+        else if (Array.isArray(d?.translated)) lyricsData.translated = d.translated;
         else return toast("Gagal menerjemahkan lirik");
       } catch {
         return toast("Terjemahan belum tersedia");
@@ -1332,7 +1366,7 @@
         st.innerHTML = `<p class="setting-desc" style="color:var(--warn);">Tidak ada lagu yang cocok.</p>`;
         return;
       }
-      const pl = { id: "imp_" + Date.now(), name: d.title || "Playlist Impor", tracks: matched };
+      const pl = { id: "imp_" + Date.now(), name: d.name || d.title || "Playlist Impor", tracks: matched };
       state.playlists.unshift(pl);
       saveJson("sp_playlists", state.playlists);
       closeModal();
@@ -1346,8 +1380,13 @@
   };
 
   // Audio FX / EQ Modal (Web Audio API)
+  function canUseWebAudioEq() {
+    const src = audio.currentSrc || audio.src || "";
+    return src.startsWith("blob:") || src.startsWith(location.origin);
+  }
   function ensureEq() {
     if (eqNodes) return eqNodes;
+    if (!canUseWebAudioEq()) return null;
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return null;
