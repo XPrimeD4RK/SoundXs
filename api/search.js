@@ -63,6 +63,9 @@ function pickBestTranscodings(track) {
     const proto = t?.format?.protocol || "";
     const mime = t?.format?.mime_type || "";
     const preset = String(t?.preset || "").toLowerCase();
+    const urlStr = String(t?.url || "").toLowerCase();
+    const isEncrypted = proto.includes("encrypted") || /encrypted|cbc|ctr|drm/i.test(preset + " " + mime + " " + urlStr);
+    if (isEncrypted) return -100;
     if (proto === "progressive" && mime.includes("mpeg")) return 100;
     if (proto === "progressive") return 90;
     if (proto === "hls" && mime.includes("mpeg")) return 80;

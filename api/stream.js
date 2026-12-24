@@ -1,3 +1,8 @@
+/*
+Scrape by xs0ciety505/xs0cietyHUB
+t.me/xs0cietyHUB
+wa.me/9779845668812
+*/
 // api/stream.js
 import { rateLimit } from "../lib/ratelimit.js";
 import {
@@ -40,7 +45,7 @@ export default async function handler(req, res) {
 
     if (/\/media\/soundcloud:/i.test(parsed.pathname)) {
       parsed.searchParams.set("client_id", String(clientId));
-      if (auth) parsed.searchParams.set("track_authorization", String(auth).slice(0, 200));
+      if (auth) parsed.searchParams.set("track_authorization", String(auth).slice(0, 2048));
       const r = await fetch(parsed.toString(), {
         signal: controller.signal,
         redirect: "follow",
@@ -69,7 +74,7 @@ export default async function handler(req, res) {
       }
     } else if (/\/tracks\/\d+\/stream/.test(parsed.pathname)) {
       parsed.searchParams.set("client_id", String(clientId));
-      if (auth) parsed.searchParams.set("track_authorization", String(auth).slice(0, 200));
+      if (auth) parsed.searchParams.set("track_authorization", String(auth).slice(0, 2048));
       const r = await fetch(parsed.toString(), {
         method: req.method === "HEAD" ? "HEAD" : "GET",
         signal: controller.signal,
