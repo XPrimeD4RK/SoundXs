@@ -2480,7 +2480,10 @@ function renderTrackList(list, containerId) {
 
   el.innerHTML = list.map((t, i) => {
     const art = t.artwork_url || (t.user && t.user.avatar_url) || DEFAULT_ART;
-    const artist = (t.user && t.user.username) || "Unknown";
+    const artist = t.artist || (t.user && t.user.username) || "Unknown";
+    const isOrigArtist = !!(t.is_verified || t.has_publisher || t.is_artist_match);
+    const previewBadge = t.is_preview ? ' <span class="text-[10px] font-semibold text-amber-300/90 bg-amber-500/15 px-1.5 py-[1px] rounded ml-1">30d</span>' : '';
+    const origBadge = isOrigArtist ? ' <span class="text-[#79c9b8] font-bold ml-1" title="Artis asli">✓</span>' : '';
     const playing = state.currentTrack && state.currentTrack.id === t.id;
     const liked = state.likes.some(l => l.id === t.id);
     const downloaded = state.downloaded.some(d => d.id === t.id);
@@ -2496,7 +2499,7 @@ function renderTrackList(list, containerId) {
           </div>
           <div class="min-w-0">
             <h4 class="text-[13px] font-semibold truncate leading-tight ${playing ? 'text-[#79c9b8]' : ''}">${esc(t.title)}</h4>
-            <p class="text-[11px] text-white/45 truncate mt-[3px]">${esc(artist)}</p>
+            <p class="text-[11px] text-white/55 truncate mt-[3px]" onclick="event.stopPropagation();openArtist(this.dataset.artist)" data-artist="${esc(artist)}" style="cursor:pointer;">${esc(artist)}${origBadge}${previewBadge}</p>
           </div>
           <div class="song-actions" onclick="event.stopPropagation()">
             <button onclick="${inPlaylist ? `removeTrackFromPlaylist(${i})` : `openAddTrackModal(${i})`}" class="w-[34px] h-[34px] rounded-full flex items-center justify-center text-white/50 tap" aria-label="${inPlaylist ? 'Hapus dari playlist' : 'Tambahkan ke playlist'}" title="${inPlaylist ? 'Hapus dari playlist' : 'Tambahkan ke playlist'}">
@@ -2713,21 +2716,26 @@ async function playTrack(idx, opts = {}) {
   document.getElementById("miniPlayer").classList.remove("hidden");
   document.getElementById("miniPlayer").style.display = "";
   document.getElementById("miniTitle").textContent = t.title || "Unknown";
-  document.getElementById("miniArtist").textContent = (t.user && t.user.username) || "Unknown";
+  const resolvedArtist = t.artist || (t.user && t.user.username) || "Unknown";
+  const artistLabel = resolvedArtist + ((t.is_verified || t.has_publisher || t.is_artist_match) ? " ✓" : "");
+  document.getElementById("miniArtist").textContent = artistLabel;
   document.getElementById("miniArt").src = t.artwork_url || (t.user && t.user.avatar_url) || DEFAULT_ART;
 
   const art = t.artwork_url || (t.user && t.user.avatar_url) || DEFAULT_ART;
   document.getElementById("fullTitle").textContent = t.title || "Unknown";
-  document.getElementById("fullArtist").textContent = (t.user && t.user.username) || "Unknown";
-  document.getElementById("fullArtistTop").textContent = (t.user && t.user.username) || "Unknown";
+  const fullArtistEl = document.getElementById("fullArtist");
+  fullArtistEl.textContent = artistLabel;
+  fullArtistEl.style.cursor = "pointer";
+  fullArtistEl.onclick = () => { if (typeof closeFullPlayer === "function") closeFullPlayer(); openArtist(resolvedArtist); };
+  document.getElementById("fullArtistTop").textContent = artistLabel;
   document.getElementById("fullArt").src = art;
   document.getElementById("lyricArt").src = art;
   document.getElementById("lyricTitle").textContent = t.title || "—";
-  document.getElementById("lyricArtist").textContent = (t.user && t.user.username) || "—";
+  document.getElementById("lyricArtist").textContent = artistLabel;
   document.getElementById("playerAmbient").style.backgroundImage = `url('${art}')`;
   document.getElementById("fullLyricArt").src = art;
   document.getElementById("fullLyricTitle").textContent = t.title || "—";
-  document.getElementById("fullLyricArtist").textContent = (t.user && t.user.username) || "—";
+  document.getElementById("fullLyricArtist").textContent = artistLabel;
 
   state.recent = t;
   localStorage.setItem("sp_recent", JSON.stringify(t));
@@ -2778,25 +2786,24 @@ async function playTrack(idx, opts = {}) {
   if (hlsPlayer) { try { hlsPlayer.destroy(); } catch {} hlsPlayer = null; }
 
   const needHls = raw.includes("hls") || t.stream_type === "hls";
+  const altIdx = Number(opts._altIdx || 0);
 
   if (needHls && typeof Hls !== "undefined" && Hls.isSupported()) {
+    let hlsNetRetries = 0;
     hlsPlayer = new Hls({
       startPosition: opts.resumeAt > 0 ? opts.resumeAt : -1,
-      maxBufferLength: 60,
-      maxMaxBufferLength: 120,
-      maxBufferSize: 60 * 1000 * 1000,
+      maxBufferLength: 45,
+      maxMaxBufferLength: 90,
       enableWorker: true,
       lowLatencyMode: false,
-      manifestLoadingMaxRetry: 6,
-      manifestLoadingRetryDelay: 500,
+      manifestLoadingMaxRetry: 2,
+      manifestLoadingRetryDelay: 600,
       manifestLoadingMaxRetryTimeout: 8000,
-      levelLoadingMaxRetry: 6,
-      levelLoadingRetryDelay: 500,
-      levelLoadingMaxRetryTimeout: 8000,
-      fragLoadingMaxRetry: 8,
-      fragLoadingRetryDelay: 500,
-      fragLoadingMaxRetryTimeout: 10000,
-      appendErrorMaxRetry: 5,
+      levelLoadingMaxRetry: 2,
+      levelLoadingRetryDelay: 600,
+      fragLoadingMaxRetry: 3,
+      fragLoadingRetryDelay: 600,
+      xhrSetup: (xhr) => { xhr.withCredentials = false; },
     });
 
     hlsPlayer.loadSource(streamUrl);
@@ -2804,7 +2811,11 @@ async function playTrack(idx, opts = {}) {
 
     hlsPlayer.on(Hls.Events.MANIFEST_PARSED, () => {
       if (myToken !== hlsToken) return;
-      audio.play().catch(err => { if (myToken === hlsToken) toast("Gagal putar: " + err.message); });
+      audio.play().catch(err => {
+        if (myToken !== hlsToken || err.name === "AbortError") return;
+        if (err.name === "NotAllowedError") { setPlayIcon(false); toast("Ketuk tombol putar untuk mulai"); return; }
+        toast("Gagal putar: " + err.message);
+      });
     });
 
     hlsPlayer.on(Hls.Events.ERROR, (e, data) => {
@@ -2812,19 +2823,35 @@ async function playTrack(idx, opts = {}) {
       if (!data.fatal) return;
 
       if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-        toast("Koneksi lambat, reconnect...");
-        setTimeout(() => {
-          if (myToken !== hlsToken) return;
-          try { hlsPlayer.startLoad(); } catch {}
-        }, 800);
+        const code = data?.response?.code || 0;
+        const alts = Array.isArray(t.transcodings) ? t.transcodings : [];
+        if ((code === 401 || code === 403 || code === 404 || code === 502 || hlsNetRetries >= 1) && altIdx + 1 < alts.length) {
+          const nextAlt = alts[altIdx + 1];
+          t.stream_url = nextAlt.url;
+          t.stream_type = nextAlt.type;
+          playTrack(idx, { ...opts, isRetry: true, _altIdx: altIdx + 1 });
+          return;
+        }
+        if (hlsNetRetries < 2 && code !== 403 && code !== 404) {
+          hlsNetRetries++;
+          toast("Koneksi lambat, reconnect (" + hlsNetRetries + "/2)...");
+          setTimeout(() => {
+            if (myToken !== hlsToken || !hlsPlayer) return;
+            try { hlsPlayer.startLoad(); } catch {}
+          }, 900);
+          return;
+        }
+        try { hlsPlayer.destroy(); } catch {}
+        hlsPlayer = null;
+        setPlayIcon(false);
+        toast(code ? "Stream gagal (" + code + "), pilih versi lain" : "Stream tidak bisa dimuat, pilih versi lain");
       } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
         try { hlsPlayer.recoverMediaError(); } catch {}
       } else {
-        toast("Stream mati, skip...");
-        setTimeout(() => {
-          if (myToken !== hlsToken) return;
-          playNext();
-        }, 1200);
+        try { hlsPlayer.destroy(); } catch {}
+        hlsPlayer = null;
+        setPlayIcon(false);
+        toast("Stream bermasalah, pilih versi lain");
       }
     });
 
@@ -3058,7 +3085,7 @@ function renderNpMenu() {
   const art = t.artwork_url || (t.user && t.user.avatar_url) || DEFAULT_ART;
   document.getElementById("npMenuArt").src = art;
   document.getElementById("npMenuTitle").textContent = t.title || "Unknown";
-  document.getElementById("npMenuArtist").textContent = (t.user && t.user.username) || "Unknown";
+  document.getElementById("npMenuArtist").textContent = t.artist || (t.user && t.user.username) || "Unknown";
   document.getElementById("npTrSwitch").setAttribute("aria-checked", state.lyricTrOn ? "true" : "false");
   const langLabel = (TR_LANGS.find(l => l[0] === state.lyricTrLang) || [])[1] || state.lyricTrLang;
   document.getElementById("npTrState").textContent = state.lyricTrOn
